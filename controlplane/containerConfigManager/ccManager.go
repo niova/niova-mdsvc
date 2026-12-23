@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -30,12 +31,15 @@ func tenantLogValue(tenantUUID string) string {
 }
 
 type Nisd struct {
-	ClientPort uint16 `yaml:"client_port"`
-	PeerPort   uint16 `yaml:"peer_port"`
+	// omitempty: a 0 port would defeat the container scripts' free-port fallback.
+	ClientPort uint16 `yaml:"client_port,omitempty"`
+	PeerPort   uint16 `yaml:"peer_port,omitempty"`
 	ID         string `yaml:"uuid"`
 	DevID      string `yaml:"name"`
 	InitDev    bool   `yaml:"init"`
 	Args       string `yaml:"cmdline_args"`
+	// Extra carries keys unknown to config-gen through to the generated file.
+	Extra map[string]any `yaml:",inline"`
 }
 
 type s3Config struct {
@@ -48,6 +52,32 @@ type NisdCntrConfig struct {
 	S3Config   s3Config         `yaml:"s3_config"`
 	Gossip     pmCmn.GossipInfo `yaml:"gossip"`
 	NisdConfig []Nisd           `yaml:"nisd_config"`
+	// Extra carries keys unknown to config-gen (nisd_env, nisd_paths, ...)
+	// through to the generated file.
+	Extra map[string]any `yaml:",inline"`
+}
+
+// applyCPValues overrides the config values with the control plane's, keeping
+// the config value for every field the control plane has no data for. It fails
+// when neither has a uuid: the container scripts would then make one up and,
+// with init set, format the device.
+func applyCPValues(nisd *Nisd, info *cpLib.Nisd, args string) error {
+	if info.ID != "" {
+		nisd.ID = info.ID
+	}
+	if len(info.NetInfo) > 0 && info.NetInfo[ZERO_INDEX].Port != 0 {
+		nisd.ClientPort = info.NetInfo[ZERO_INDEX].Port
+	}
+	if info.PeerPort != 0 {
+		nisd.PeerPort = info.PeerPort
+	}
+	if args != "" {
+		nisd.Args = args
+	}
+	if nisd.ID == "" {
+		return fmt.Errorf("no nisd uuid for %q in the control plane or the config file", nisd.DevID)
+	}
+	return nil
 }
 
 // loadConfig loads config from file if present, otherwise creates a new one.
@@ -147,7 +177,7 @@ func main() {
 	nisdArgs, err := c.GetNisdArgs(req)
 	if err != nil {
 		log.Warnf("failed to fetch nisd args (backend may not support /api/nisd_args): %v; "+
-			"generating config with empty cmdline_args", err)
+			"keeping cmdline_args from the config file", err)
 	}
 	naS := nisdArgs.BuildCmdArgs()
 
@@ -168,6 +198,14 @@ func main() {
 		}
 		pt := pts[ZERO_INDEX]
 
+		if pt.NISDUUID == "" {
+			log.Warnf("control plane has no nisd uuid for partition %q; keeping the config file values", nisd.DevID)
+			if err := applyCPValues(&conf.NisdConfig[i], &cpLib.Nisd{}, naS); err != nil {
+				log.Error(err)
+				os.Exit(-1)
+			}
+			continue
+		}
 		log.Info("fetched device info from control plane: ", pt.NISDUUID)
 
 		log.Info("setting nisd id: ", pt.NISDUUID)
@@ -178,11 +216,10 @@ func main() {
 			log.Errorf("failed to get nisd details for %q (partition_id=%s, raft=%s): %v", pt.NISDUUID, nisd.DevID, *raftID, err)
 			os.Exit(-1)
 		}
-		conf.NisdConfig[i].ID = nisdInfo.ID
-		conf.NisdConfig[i].ClientPort = nisdInfo.NetInfo[ZERO_INDEX].Port
-		conf.NisdConfig[i].PeerPort = nisdInfo.PeerPort
-		conf.NisdConfig[i].DevID = nisd.DevID
-		conf.NisdConfig[i].Args = naS
+		if err := applyCPValues(&conf.NisdConfig[i], nisdInfo, naS); err != nil {
+			log.Error(err)
+			os.Exit(-1)
+		}
 		log.Info("fetched nisd info from control plane: ", nisdInfo)
 
 	}
